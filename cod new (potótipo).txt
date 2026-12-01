@@ -1,0 +1,195 @@
+#include <SPI.h>
+#include <MFRC522.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+
+// ===== Pinos (iguais ao seu código original) =====
+#define SS_PIN       5
+#define RST_PIN      4
+#define LED_VERDE    33
+#define LED_VERMELHO 32
+#define LED_AMARELO  25
+#define BUZZER       27
+
+MFRC522 rfid(SS_PIN, RST_PIN);
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+// ===== CONFIGURE AQUI =====
+const char* ssid  = "WIFI LISA";
+const char* senha = "34Eua7WYBn";
+
+// IP do computador onde roda o XAMPP (descubra com o comando "ipconfig")
+const char* URL_SERVIDOR = "http://192.168.0.10/checkponto/registrar.php";
+// Site: Administração > Terminais RFID > Copiar token
+const char* TOKEN = "COLE_AQUI_O_TOKEN_DO_TERMINAL";
+// ==========================
+
+void apagarLeds() {
+  digitalWrite(LED_VERDE, LOW);
+  digitalWrite(LED_VERMELHO, LOW);
+  digitalWrite(LED_AMARELO, LOW);
+}
+
+void beep(int vezes, int duracao) {
+  for (int i = 0; i < vezes; i++) {
+    digitalWrite(BUZZER, HIGH);
+    delay(duracao);
+    digitalWrite(BUZZER, LOW);
+    delay(100);
+  }
+}
+
+// Código do cartão em hexadecimal maiúsculo, ex.: "A1B2C3D4"
+// (o "0" à esquerda garante que um byte como 0x0A não vire só "A")
+String lerUID() {
+  String uid = "";
+  for (byte i = 0; i < rfid.uid.size; i++) {
+    if (rfid.uid.uidByte[i] < 0x10) uid += "0";
+    uid += String(rfid.uid.uidByte[i], HEX);
+  }
+  uid.toUpperCase();
+  return uid;
+}
+
+// Tenta conectar ao Wi-Fi por até 15 segundos
+void conectarWifi() {
+  WiFi.begin(ssid, senha);
+  unsigned long inicio = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - inicio < 15000) {
+    delay(300);
+  }
+}
+
+// Envia o código do cartão ao site e devolve a resposta (ex.: "OK|ENTRADA|Maria")
+String enviarParaSite(String uid) {
+  HTTPClient http;
+  http.begin(URL_SERVIDOR);
+  http.setTimeout(5000);
+  http.addHeader("Content-Type", "application/x-www-form-urlencoded");
+  int codigo = http.POST("token=" + String(TOKEN) + "&uid=" + uid);
+  String resposta = (codigo > 0) ? http.getString() : "ERRO|REDE";
+  http.end();
+  resposta.trim();
+  return resposta;
+}
+
+// Devolve o campo número "indice" (0, 1, 2...) de um texto separado por "|"
+String campo(String texto, int indice) {
+  int inicio = 0;
+  for (int i = 0; i < indice; i++) {
+    inicio = texto.indexOf('|', inicio);
+    if (inicio < 0) return "";
+    inicio++;
+  }
+  int fim = texto.indexOf('|', inicio);
+  if (fim < 0) fim = texto.length();
+  return texto.substring(inicio, fim);
+}
+
+// Mostra a resposta do site no display, nos LEDs e no buzzer
+void mostrarResultado(String r) {
+  String status  = campo(r, 0);
+  String detalhe = campo(r, 1);
+  String nome    = campo(r, 2);
+
+  apagarLeds();
+  lcd.clear();
+
+  if (status == "OK") {                         // batida registrada
+    digitalWrite(LED_VERDE, HIGH);
+    lcd.print(detalhe == "ENTRADA" ? "Entrada" : "Saida");
+    lcd.setCursor(0, 1);
+    lcd.print(nome);
+    beep(detalhe == "ENTRADA" ? 1 : 2, 150);
+  } else if (status == "REPETIDO") {            // mesma pessoa, há poucos segundos
+    digitalWrite(LED_AMARELO, HIGH);
+    lcd.print("Ja registrado");
+    lcd.setCursor(0, 1);
+    lcd.print(detalhe);
+    beep(1, 80);
+  } else if (status == "NEGADO") {              // cartão sem dono ou pessoa desativada
+    digitalWrite(LED_VERMELHO, HIGH);
+    if (detalhe == "INATIVO") {
+      lcd.print("Cadastro");
+      lcd.setCursor(0, 1);
+      lcd.print("desativado");
+    } else {
+      lcd.print("Cartao nao");
+      lcd.setCursor(0, 1);
+      lcd.print("cadastrado");
+    }
+    beep(3, 150);
+  } else {                                      // erro de token, rede, etc.
+    digitalWrite(LED_VERMELHO, HIGH);
+    lcd.print("Erro no sistema");
+    lcd.setCursor(0, 1);
+    lcd.print(detalhe);
+    beep(3, 150);
+  }
+}
+
+void mostrarPronto() {
+  apagarLeds();
+  lcd.clear();
+  lcd.print("Aproxime cartao");
+}
+
+void setup() {
+  Serial.begin(115200);
+  SPI.begin();
+  rfid.PCD_Init();
+
+  pinMode(LED_VERDE, OUTPUT);
+  pinMode(LED_VERMELHO, OUTPUT);
+  pinMode(LED_AMARELO, OUTPUT);
+  pinMode(BUZZER, OUTPUT);
+  apagarLeds();
+
+  lcd.init();
+  lcd.backlight();
+  lcd.print("Conectando WiFi");
+
+  conectarWifi();
+  lcd.clear();
+  if (WiFi.status() == WL_CONNECTED) {
+    lcd.print("IP:");
+    lcd.setCursor(0, 1);
+    lcd.print(WiFi.localIP());
+    delay(2000);
+  }
+  mostrarPronto();
+}
+
+void loop() {
+  // Sem Wi-Fi não há como registrar: avisa e tenta reconectar
+  if (WiFi.status() != WL_CONNECTED) {
+    apagarLeds();
+    digitalWrite(LED_AMARELO, HIGH);
+    lcd.clear();
+    lcd.print("Sem Wi-Fi...");
+    conectarWifi();
+    mostrarPronto();
+    return;
+  }
+
+  // Só continua se um cartão novo foi encostado no leitor
+  if (!rfid.PICC_IsNewCardPresent() || !rfid.PICC_ReadCardSerial()) return;
+
+  String uid = lerUID();
+  rfid.PICC_HaltA();          // o cartão só é lido de novo depois de ser afastado
+  rfid.PCD_StopCrypto1();
+
+  apagarLeds();
+  digitalWrite(LED_AMARELO, HIGH);
+  lcd.clear();
+  lcd.print("Enviando...");
+
+  String resposta = enviarParaSite(uid);
+  Serial.println(uid + " -> " + resposta);   // útil para testar pelo Monitor Serial
+  mostrarResultado(resposta);
+
+  delay(2000);
+  mostrarPronto();
+}
