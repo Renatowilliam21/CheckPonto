@@ -1,0 +1,189 @@
+#include <SPI.h>
+#include <MFRC522.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <WiFi.h>
+#include <WebServer.h>
+
+#define SS_PIN      5
+#define RST_PIN     4
+#define LED_VERDE   33
+#define LED_VERMELHO 32
+#define LED_AMARELO 25
+#define BUZZER      27
+
+MFRC522 rfid(SS_PIN, RST_PIN);
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+WebServer server(80);
+
+const char* ssid = "WIFI LISA";
+const char* senha = "34Eua7WYBn";
+
+#define MAX_CARTOES 30
+String nomes[MAX_CARTOES];
+String uidsCadastrados[MAX_CARTOES];
+int totalCartoes = 0;
+
+bool modoCadastro = false;
+String nomeCadastro = "";
+String uidCadastro = "";
+
+void apagarLeds() {
+  digitalWrite(LED_VERDE, LOW);
+  digitalWrite(LED_VERMELHO, LOW);
+  digitalWrite(LED_AMARELO, LOW);
+}
+
+void beep(int vezes, int duracao) {
+  for (int i = 0; i < vezes; i++) {
+    digitalWrite(BUZZER, HIGH);
+    delay(duracao);
+    digitalWrite(BUZZER, LOW);
+    delay(100);
+  }
+}
+
+String lerUID() {
+  String uid = "";
+  for (byte i = 0; i < rfid.uid.size; i++) {
+    uid += String(rfid.uid.uidByte[i], HEX);
+  }
+  uid.toUpperCase();
+  return uid;
+}
+
+int buscarCartao(String uid) {
+  for (int i = 0; i < totalCartoes; i++) {
+    if (uidsCadastrados[i] == uid) return i;
+  }
+  return -1;
+}
+
+void handleRoot() {
+  String html = "<html><body><h2>Cadastro de Cartoes RFID</h2>";
+  html += "<form action='/cadastrar' method='POST'>";
+  html += "Nome: <input type='text' name='nome' required>";
+  html += "<input type='submit' value='Cadastrar'></form><br>";
+  html += "<form action='/concluir' method='POST'>";
+  html += "<input type='submit' value='Concluir Cadastro'></form><br>";
+  html += "<p>Modo cadastro: " + String(modoCadastro ? "ATIVO - " + nomeCadastro : "inativo") + "</p>";
+  html += "<p>UID lido: " + uidCadastro + "</p>";
+  html += "<p>Total cartoes cadastrados: " + String(totalCartoes) + "</p>";
+  html += "</body></html>";
+  server.send(200, "text/html", html);
+}
+
+void handleCadastrar() {
+  if (server.hasArg("nome")) {
+    nomeCadastro = server.arg("nome");
+    uidCadastro = "";
+    modoCadastro = true;
+    lcd.clear();
+    lcd.print("Cadastro ativo");
+    lcd.setCursor(0, 1);
+    lcd.print(nomeCadastro);
+  }
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+
+void handleConcluir() {
+  if (modoCadastro && uidCadastro != "") {
+    int idxExistente = buscarCartao(uidCadastro);
+    if (idxExistente >= 0) {
+      nomes[idxExistente] = nomeCadastro;
+      lcd.clear();
+      lcd.print("Nome atualizado!");
+    } else if (totalCartoes < MAX_CARTOES) {
+      nomes[totalCartoes] = nomeCadastro;
+      uidsCadastrados[totalCartoes] = uidCadastro;
+      totalCartoes++;
+      lcd.clear();
+      lcd.print("Cadastrado!");
+    }
+    beep(2, 150);
+  }
+  modoCadastro = false;
+  nomeCadastro = "";
+  uidCadastro = "";
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+
+void setup() {
+  Serial.begin(115200);
+  SPI.begin();
+  rfid.PCD_Init();
+
+  pinMode(LED_VERDE, OUTPUT);
+  pinMode(LED_VERMELHO, OUTPUT);
+  pinMode(LED_AMARELO, OUTPUT);
+  pinMode(BUZZER, OUTPUT);
+  apagarLeds();
+
+  lcd.init();
+  lcd.backlight();
+  lcd.print("Iniciando...");
+
+  WiFi.begin(ssid, senha);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(300);
+  }
+  lcd.clear();
+  lcd.print("IP:");
+  lcd.setCursor(0, 1);
+  lcd.print(WiFi.localIP());
+  delay(2000);
+
+  server.on("/", handleRoot);
+  server.on("/cadastrar", HTTP_POST, handleCadastrar);
+  server.on("/concluir", HTTP_POST, handleConcluir);
+  server.begin();
+}
+
+void loop() {
+  server.handleClient();
+
+  if (modoCadastro) {
+    apagarLeds();
+    digitalWrite(LED_AMARELO, HIGH);
+
+    if (uidCadastro == "" && rfid.PICC_IsNewCardPresent() && rfid.PICC_ReadCardSerial()) {
+      uidCadastro = lerUID();
+      lcd.clear();
+      lcd.print("Cartao lido!");
+      lcd.setCursor(0, 1);
+      lcd.print("Conclua no site");
+      beep(1, 150);
+      rfid.PICC_HaltA();
+    }
+    return;
+  }
+
+  if (rfid.PICC_IsNewCardPresent() && rfid.PICC_ReadCardSerial()) {
+    String uid = lerUID();
+    int idx = buscarCartao(uid);
+    apagarLeds();
+
+    if (idx >= 0) {
+      digitalWrite(LED_VERDE, HIGH);
+      lcd.clear();
+      lcd.print("Bem-vindo(a)");
+      lcd.setCursor(0, 1);
+      lcd.print(nomes[idx]);
+      beep(1, 200);
+    } else {
+      digitalWrite(LED_VERMELHO, HIGH);
+      lcd.clear();
+      lcd.print("Cartao nao");
+      lcd.setCursor(0, 1);
+      lcd.print("reconhecido");
+      beep(3, 150);
+    }
+    delay(2000);
+    apagarLeds();
+    lcd.clear();
+    lcd.print("Aproxime cartao");
+    rfid.PICC_HaltA();
+  }
+}
